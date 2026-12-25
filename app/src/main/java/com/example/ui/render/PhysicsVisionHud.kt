@@ -165,6 +165,7 @@ private fun DrawScope.drawLogArrow(
 fun PhysicsVisionHudPanel(
     telemetry: RunTelemetry,
     modifier: Modifier = Modifier,
+    speedUnit: com.example.data.SpeedUnit = com.example.data.SpeedUnit.MPS,
 ) {
     val totalE = telemetry.totalEnergyJ.coerceAtLeast(1f)
     val keFraction = (telemetry.kineticEnergyJ / totalE).coerceIn(0f, 1f)
@@ -191,7 +192,7 @@ fun PhysicsVisionHudPanel(
         ) {
             MetricCell("FPS", "${telemetry.fps}", EmeraldSafe)
             MetricCell("FRAME", String.format(Locale.US, "%.1fms", telemetry.frameTimeMs), StarlightText)
-            MetricCell("SPEED", String.format(Locale.US, "%.1f", telemetry.speedMps), EmeraldSafe)
+            MetricCell(speedUnit.label.uppercase(Locale.US), speedUnit.formatCompact(telemetry.speedMps), EmeraldSafe)
             MetricCell("TENSION", String.format(Locale.US, "%.0fN", telemetry.tensionNewtons), tensionColor)
             MetricCell("G-FORCE", String.format(Locale.US, "%.1fG", telemetry.currentGForce), SolarAmber)
         }

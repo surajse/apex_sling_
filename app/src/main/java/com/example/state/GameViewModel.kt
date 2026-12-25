@@ -6,6 +6,11 @@ import android.content.Context
 import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.LocalPreferencesRepository
+import com.example.data.PlayerProgress
+import com.example.data.SpeedUnit
+import com.example.data.TetherUnlockRules
+import com.example.data.VisualTheme
 import com.example.physics.AnchorNode
 import com.example.physics.AnchorType
 import com.example.physics.PhysicsConstants
@@ -26,10 +31,12 @@ import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Coordinates game state machine, background chunk streaming (Dispatchers.Default),
- * zero-alloc pools, Physics Vision toggle, and <350ms instant restarts with 450ms tap guard.
+ * Coordinates game state machine, offline DataStore persistence, skill-based tether unlocks,
+ * background chunk streaming (Dispatchers.Default), zero-alloc pools, and instant restarts.
  */
 class GameViewModel(application: Application) : AndroidViewModel(application) {
+    private val preferences = LocalPreferencesRepository(application.applicationContext)
+
     val isLiteMode: Boolean = run {
         val am = application.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         am?.isLowRamDevice == true
@@ -54,8 +61,14 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
     private val _physicsVisionEnabled = MutableStateFlow(false)
     val physicsVisionEnabled: StateFlow<Boolean> = _physicsVisionEnabled.asStateFlow()
 
+    private val _progress = MutableStateFlow(PlayerProgress())
+    val progress: StateFlow<PlayerProgress> = _progress.asStateFlow()
+
     private val _personalBestM = MutableStateFlow(0f)
     val personalBestM: StateFlow<Float> = _personalBestM.asStateFlow()
+
+    private val _unlockToastText = MutableStateFlow<String?>(null)
+    val unlockToastText: StateFlow<String?> = _unlockToastText.asStateFlow()
 
     private var activeSeedCode: String = "APEX-OPEN"
     private var chunkGenerator = ChunkGenerator(activeSeedCode)
@@ -63,7 +76,7 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
     private var tailAnchor: AnchorNode? = null
     private val isStreamingChunk = AtomicBoolean(false)
 
-    // Ephemeral visual feedback state mutated cleanly on the render thread (zero allocations)
+    // Ephemeral visual feedback state mutated cleanly on render thread (zero allocations)
     @Volatile var hitstopRemainingS: Float = 0f
     @Volatile var slowMoRemainingS: Float = 0f
     @Volatile var shakeTrauma: Float = 0f
@@ -77,14 +90,24 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
     @Volatile var apexFlashAlpha: Float = 0f
     @Volatile var isPointerHolding: Boolean = false
     @Volatile var dragStartY: Float = 0f
+    @Volatile var crossedPbBannerThisRun: Boolean = false
+    @Volatile var runStartPbSnapshotM: Float = 0f
     @Volatile var currentSeedLabel: String = activeSeedCode
         private set
 
     init {
+        viewModelScope.launch {
+            preferences.progressFlow.collect { saved ->
+                _progress.value = saved
+                _personalBestM.value = saved.personalBestM
+                world.material = saved.selectedMaterial
+            }
+        }
         prepareStarterWorld(autoStartMenu = true)
     }
 
     private fun prepareStarterWorld(autoStartMenu: Boolean) {
+        world.material = _progress.value.selectedMaterial
         chunkGenerator = ChunkGenerator(activeSeedCode)
         chunkGenerator.resetIds()
         highestChunkGenerated = -1
@@ -94,7 +117,6 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
         val starterAnchors = ArrayList<AnchorNode>(32)
         val starterSegments = ArrayList<WorldSegment>(24)
 
-        // Starter idle pendulum anchor at x=0, y=9.5 so the player immediately swings on launch
         val starterAnchor = AnchorNode(
             id = 0,
             basePosition = Vec2(0f, 9.5f),
@@ -127,15 +149,59 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
         comboCount = 0
         apexFlashAlpha = 0f
         isPointerHolding = false
+        crossedPbBannerThisRun = false
+        runStartPbSnapshotM = _progress.value.personalBestM
 
         _gameState.value = if (autoStartMenu) GameState.Menu else GameState.Playing
         publishTelemetrySnapshot(fps = 60, frameTimeMs = 16.6f)
     }
 
+    fun selectTetherMaterial(material: TetherMaterial) {
+        val current = _progress.value
+        if (material !in current.unlockedMaterials) return
+        world.material = material
+        _progress.value = current.copy(selectedMaterial = material)
+        viewModelScope.launch { preferences.setSelectedMaterial(material) }
+        if (_gameState.value is GameState.Menu) {
+            prepareStarterWorld(autoStartMenu = true)
+        }
+    }
+
+    fun selectVisualTheme(theme: VisualTheme) {
+        _progress.value = _progress.value.copy(visualTheme = theme)
+        viewModelScope.launch { preferences.setVisualTheme(theme) }
+    }
+
+    fun selectSpeedUnit(unit: SpeedUnit) {
+        _progress.value = _progress.value.copy(speedUnit = unit)
+        viewModelScope.launch { preferences.setSpeedUnit(unit) }
+    }
+
+    fun setAudioEnabled(enabled: Boolean) {
+        _progress.value = _progress.value.copy(audioEnabled = enabled)
+        viewModelScope.launch { preferences.setAudioEnabled(enabled) }
+    }
+
+    fun setHapticsEnabled(enabled: Boolean) {
+        _progress.value = _progress.value.copy(hapticsEnabled = enabled)
+        viewModelScope.launch { preferences.setHapticsEnabled(enabled) }
+    }
+
+    fun setReducedMotion(enabled: Boolean) {
+        _progress.value = _progress.value.copy(reducedMotion = enabled)
+        viewModelScope.launch { preferences.setReducedMotion(enabled) }
+    }
+
+    fun clearUnlockToast() {
+        _unlockToastText.value = null
+    }
+
     fun startRunFromMenu() {
         if (_gameState.value !is GameState.Menu) return
+        runStartPbSnapshotM = _progress.value.personalBestM
+        crossedPbBannerThisRun = false
+        _unlockToastText.value = null
         _gameState.value = GameState.Playing
-        // Give player an energizing forward push along their starter swing
         world.body.isTucked = false
         world.releaseTether()
         world.body.velocity = Vec2(13.5f, 5.2f)
@@ -161,8 +227,8 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
         if (current is GameState.Crashed && nowMs - current.timestampMs < GAME_OVER_TAP_GUARD_MS) {
             return
         }
+        _unlockToastText.value = null
         prepareStarterWorld(autoStartMenu = false)
-        // Instant launch momentum so player is flying within <350ms
         world.body.velocity = Vec2(11.5f, 0.5f)
     }
 
@@ -198,15 +264,12 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
                     if (world.hasCandidateAnchor()) {
                         world.requestAttach()
                     } else {
-                        // Mid-air hold tucks the runner into a low-drag teardrop
                         world.body.isTucked = true
-                        world.requestAttach() // Still arms 80ms input buffer
+                        world.requestAttach()
                     }
                 }
             }
-            is GameState.RopeSnapped, is GameState.Crashed -> {
-                restartRun()
-            }
+            is GameState.RopeSnapped, is GameState.Crashed -> restartRun()
             is GameState.Paused -> Unit
         }
     }
@@ -231,13 +294,13 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
 
     fun triggerRopeSnapped(peakTensionN: Float, limitN: Float, anchorX: Float, anchorY: Float) {
         val dist = world.maxDistanceM
-        if (dist > _personalBestM.value) _personalBestM.value = dist
+        recordRunCompletion(dist, world.peakSpeedMps, world.maxGForce, didSnap = true)
         snappedStubTimerS = 0.28f
         snappedStubStartX = anchorX
         snappedStubStartY = anchorY
         snappedStubEndX = world.body.position.x
         snappedStubEndY = world.body.position.y
-        shakeTrauma = 1.0f
+        if (!_progress.value.reducedMotion) shakeTrauma = 1.0f
         slowMoRemainingS = 0.30f
         comboCount = 0
         isPointerHolding = false
@@ -264,8 +327,8 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
 
     fun triggerCrashed(reason: String) {
         val dist = world.maxDistanceM
-        if (dist > _personalBestM.value) _personalBestM.value = dist
-        shakeTrauma = 0.85f
+        recordRunCompletion(dist, world.peakSpeedMps, world.maxGForce, didSnap = false)
+        if (!_progress.value.reducedMotion) shakeTrauma = 0.85f
         slowMoRemainingS = 0.28f
         comboCount = 0
         isPointerHolding = false
@@ -289,7 +352,30 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
-    /** Pre-generates upcoming procedural chunks off the UI thread when past 60% of loaded runway. */
+    private fun recordRunCompletion(
+        runDistanceM: Float,
+        runPeakSpeedMps: Float,
+        runMaxGForce: Float,
+        didSnap: Boolean,
+    ) {
+        val eval = TetherUnlockRules.evaluateRunAndUnlocks(
+            current = _progress.value,
+            runDistanceM = runDistanceM,
+            runPeakSpeedMps = runPeakSpeedMps,
+            runMaxGForce = runMaxGForce,
+            didSnap = didSnap,
+        )
+        _progress.value = eval.updatedProgress
+        _personalBestM.value = eval.updatedProgress.personalBestM
+        if (eval.newlyUnlocked.isNotEmpty()) {
+            val names = eval.newlyUnlocked.joinToString(", ") { it.displayName }
+            _unlockToastText.value = "UNLOCKED: $names"
+        }
+        viewModelScope.launch {
+            preferences.saveProgress(eval.updatedProgress)
+        }
+    }
+
     fun maybeStreamNextChunk() {
         val loadedEndX = (highestChunkGenerated + 1) * ChunkGenerator.CHUNK_LENGTH_M
         if (world.body.position.x < loadedEndX - STREAM_LOOKAHEAD_M) return
@@ -340,14 +426,6 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
             activeBiomeName = biome,
             activeMaterialName = world.material.displayName,
         )
-    }
-
-    fun canRestartNow(nowElapsedMs: Long = SystemClock.elapsedRealtime()): Boolean {
-        return when (val s = _gameState.value) {
-            is GameState.RopeSnapped -> nowElapsedMs - s.timestampMs >= GAME_OVER_TAP_GUARD_MS
-            is GameState.Crashed -> nowElapsedMs - s.timestampMs >= GAME_OVER_TAP_GUARD_MS
-            else -> true
-        }
     }
 
     companion object {

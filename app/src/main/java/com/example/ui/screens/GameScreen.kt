@@ -26,6 +26,7 @@ import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.outlined.Science
+import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -37,7 +38,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -49,6 +52,7 @@ import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -58,6 +62,10 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.SpeedUnit
+import com.example.data.VisualTheme
+import com.example.feedback.HapticEngine
+import com.example.feedback.ProceduralAudio
 import com.example.state.GameState
 import com.example.state.GameViewModel
 import com.example.state.RunTelemetry
@@ -73,45 +81,72 @@ import com.example.ui.theme.StarlightText
 import java.util.Locale
 
 /**
- * Full-bleed edge-to-edge Apex Sling game screen with raw pointerInput (zero clickable lag),
- * Keyboard Spacebar / Gamepad A support, BackHandler pause guard, and WindowInsets.safeDrawing HUD.
+ * Full-bleed edge-to-edge Apex Sling game screen with raw pointerInput, Keyboard Spacebar/Gamepad A,
+ * BackHandler pause guard, ProceduralAudio & HapticEngine lifecycle cleanup, and Tether/Settings sheet.
  */
 @Composable
 fun GameScreen(
     viewModel: GameViewModel,
     modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
     val gameState by viewModel.gameState.collectAsStateWithLifecycle()
     val telemetry by viewModel.telemetry.collectAsStateWithLifecycle()
     val physicsVisionEnabled by viewModel.physicsVisionEnabled.collectAsStateWithLifecycle()
+    val progress by viewModel.progress.collectAsStateWithLifecycle()
     val personalBestM by viewModel.personalBestM.collectAsStateWithLifecycle()
+    val unlockToastText by viewModel.unlockToastText.collectAsStateWithLifecycle()
+
+    var showSettingsSheet by remember { mutableStateOf(false) }
+
+    val audioEngine = remember { ProceduralAudio(context.applicationContext) }
+    val hapticEngine = remember { HapticEngine(context.applicationContext) }
+
+    // Keep feedback engines synced strictly to persisted toggles
+    LaunchedEffect(progress.audioEnabled) {
+        audioEngine.setEnabled(progress.audioEnabled)
+    }
+    LaunchedEffect(progress.hapticsEnabled) {
+        hapticEngine.isEnabled = progress.hapticsEnabled
+    }
 
     val focusRequester = remember { FocusRequester() }
     val lifecycleOwner = LocalLifecycleOwner.current
 
-    // Auto-pause gracefully when user switches apps or receives a call
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_PAUSE) {
-                viewModel.pauseGame()
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> {
+                    viewModel.pauseGame()
+                    audioEngine.onPause()
+                }
+                Lifecycle.Event.ON_RESUME -> {
+                    audioEngine.onResume()
+                }
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            audioEngine.release()
+        }
     }
 
     LaunchedEffect(Unit) {
         focusRequester.requestFocus()
     }
 
-    // Intercept Android Back button during Playing -> Pause instead of closing the activity
-    BackHandler(enabled = gameState is GameState.Playing || gameState is GameState.Paused) {
-        when (gameState) {
-            is GameState.Playing -> viewModel.pauseGame()
-            is GameState.Paused -> viewModel.resumeGame()
+    BackHandler(enabled = showSettingsSheet || gameState is GameState.Playing || gameState is GameState.Paused) {
+        when {
+            showSettingsSheet -> showSettingsSheet = false
+            gameState is GameState.Playing -> viewModel.pauseGame()
+            gameState is GameState.Paused -> viewModel.resumeGame()
             else -> Unit
         }
     }
+
+    val isDaylight = progress.visualTheme == VisualTheme.DAYLIGHT
 
     Box(
         modifier = modifier
@@ -119,6 +154,7 @@ fun GameScreen(
             .focusRequester(focusRequester)
             .focusable()
             .onKeyEvent { event ->
+                if (showSettingsSheet) return@onKeyEvent false
                 val code = event.nativeKeyEvent.keyCode
                 val isActionKey = code == KeyEvent.KEYCODE_SPACE ||
                     code == KeyEvent.KEYCODE_ENTER ||
@@ -144,6 +180,10 @@ fun GameScreen(
             viewModel = viewModel,
             gameState = gameState,
             physicsVisionEnabled = physicsVisionEnabled,
+            visualTheme = progress.visualTheme,
+            reducedMotion = progress.reducedMotion,
+            audioEngine = audioEngine,
+            hapticEngine = hapticEngine,
             modifier = Modifier
                 .fillMaxSize()
                 .testTag("game_canvas")
@@ -178,32 +218,57 @@ fun GameScreen(
                 .padding(horizontal = 16.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.SpaceBetween,
         ) {
-            // Top bar: Pause (48dp), Distance/Speed (tnum), Physics Vision toggle (48dp)
             TopHudBar(
                 gameState = gameState,
                 telemetry = telemetry,
+                speedUnit = progress.speedUnit,
+                isDaylight = isDaylight,
                 physicsVisionEnabled = physicsVisionEnabled,
                 onPauseClick = { viewModel.pauseGame() },
+                onOpenSettings = { showSettingsSheet = true },
                 onTogglePhysicsVision = { viewModel.togglePhysicsVision() },
             )
 
-            // Expandable free Physics Vision panel
             if (physicsVisionEnabled && (gameState is GameState.Playing || gameState is GameState.Paused || gameState is GameState.Menu)) {
                 PhysicsVisionHudPanel(
                     telemetry = telemetry,
+                    speedUnit = progress.speedUnit,
                     modifier = Modifier
                         .padding(top = 8.dp)
                         .testTag("physics_vision_panel"),
                 )
             }
 
+            if (unlockToastText != null) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.CenterHorizontally)
+                        .padding(top = 12.dp)
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(EmeraldSafe.copy(alpha = 0.22f))
+                        .border(1.dp, EmeraldSafe, RoundedCornerShape(20.dp))
+                        .padding(horizontal = 14.dp, vertical = 6.dp)
+                        .testTag("unlock_toast_banner"),
+                ) {
+                    Text(
+                        text = unlockToastText ?: "",
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            color = if (isDaylight) Color(0xFF065F46) else EmeraldSafe,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 1.sp,
+                        ),
+                    )
+                }
+            }
+
             Spacer(modifier = Modifier.weight(1f))
 
-            // Bottom subtle live hints / state overlays
             when (gameState) {
                 is GameState.Menu -> {
                     MenuOverlay(
                         isLiteMode = viewModel.isLiteMode,
+                        isDaylight = isDaylight,
+                        materialName = progress.selectedMaterial.displayName,
                         seedLabel = viewModel.currentSeedLabel,
                     )
                 }
@@ -228,17 +293,17 @@ fun GameScreen(
                         }
                     }
                 }
-                is GameState.Paused -> Unit
-                is GameState.RopeSnapped, is GameState.Crashed -> Unit
+                is GameState.Paused, is GameState.RopeSnapped, is GameState.Crashed -> Unit
             }
         }
 
-        // Centered modal overlays for Paused / Game Over (only when state matches)
+        // Centered modal overlays for Paused / Game Over
         when (val state = gameState) {
             is GameState.Paused -> {
                 PausedOverlay(
                     onResume = { viewModel.resumeGame() },
                     onRestart = { viewModel.restartRun() },
+                    onOpenSettings = { showSettingsSheet = true },
                     onQuit = { viewModel.returnToMenu() },
                 )
             }
@@ -250,6 +315,8 @@ fun GameScreen(
                     personalBestM = personalBestM,
                     peakSpeedMps = telemetry.peakSpeedMps,
                     maxGForce = telemetry.maxGForce,
+                    speedUnit = progress.speedUnit,
+                    unlockNotice = unlockToastText,
                     onRestart = { viewModel.restartRun() },
                 )
             }
@@ -261,10 +328,27 @@ fun GameScreen(
                     personalBestM = personalBestM,
                     peakSpeedMps = state.peakSpeedMps,
                     maxGForce = state.maxGForce,
+                    speedUnit = progress.speedUnit,
+                    unlockNotice = unlockToastText,
                     onRestart = { viewModel.restartRun() },
                 )
             }
             else -> Unit
+        }
+
+        if (showSettingsSheet) {
+            TetherAndSettingsSheet(
+                progress = progress,
+                physicsVisionEnabled = physicsVisionEnabled,
+                onSelectMaterial = { viewModel.selectTetherMaterial(it) },
+                onSelectTheme = { viewModel.selectVisualTheme(it) },
+                onSelectSpeedUnit = { viewModel.selectSpeedUnit(it) },
+                onToggleAudio = { viewModel.setAudioEnabled(it) },
+                onToggleHaptics = { viewModel.setHapticsEnabled(it) },
+                onToggleReducedMotion = { viewModel.setReducedMotion(it) },
+                onTogglePhysicsVision = { viewModel.togglePhysicsVision() },
+                onDismiss = { showSettingsSheet = false },
+            )
         }
     }
 }
@@ -273,28 +357,34 @@ fun GameScreen(
 private fun TopHudBar(
     gameState: GameState,
     telemetry: RunTelemetry,
+    speedUnit: SpeedUnit,
+    isDaylight: Boolean,
     physicsVisionEnabled: Boolean,
     onPauseClick: () -> Unit,
+    onOpenSettings: () -> Unit,
     onTogglePhysicsVision: () -> Unit,
 ) {
+    val hudChipBg = if (isDaylight) Color(0xCCFFFFFF) else Color(0x880E1420)
+    val hudPrimaryText = if (isDaylight) Color(0xFF0F172A) else StarlightText
+    val accentText = if (isDaylight) Color(0xFF0284C7) else CyanAccent
+
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        // Left: Pause button (full 48dp touch target) during active play, or compact brand on Menu
         if (gameState is GameState.Playing) {
             IconButton(
                 onClick = onPauseClick,
                 modifier = Modifier
                     .clip(RoundedCornerShape(14.dp))
-                    .background(Color(0x880E1420))
+                    .background(hudChipBg)
                     .testTag("pause_button"),
             ) {
                 Icon(
                     imageVector = Icons.Filled.Pause,
                     contentDescription = "Pause game",
-                    tint = StarlightText,
+                    tint = hudPrimaryText,
                     modifier = Modifier.size(22.dp),
                 )
             }
@@ -302,7 +392,7 @@ private fun TopHudBar(
             Text(
                 text = "APEX SLING",
                 style = MaterialTheme.typography.labelLarge.copy(
-                    color = CyanAccent,
+                    color = accentText,
                     letterSpacing = 2.6.sp,
                     fontWeight = FontWeight.Bold,
                 ),
@@ -310,13 +400,12 @@ private fun TopHudBar(
             )
         }
 
-        // Center: Distance + Speed + Combo (tabular numerals)
         if (gameState !is GameState.Menu) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(
                     text = String.format(Locale.US, "%.0f m", telemetry.distanceMeters),
                     style = TextStyle(
-                        color = StarlightText,
+                        color = hudPrimaryText,
                         fontSize = 24.sp,
                         fontWeight = FontWeight.Bold,
                         fontFeatureSettings = "tnum",
@@ -328,9 +417,9 @@ private fun TopHudBar(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = String.format(Locale.US, "%.1f m/s", telemetry.speedMps),
+                        text = speedUnit.format(telemetry.speedMps),
                         style = TextStyle(
-                            color = EmeraldSafe,
+                            color = if (isDaylight) Color(0xFF059669) else EmeraldSafe,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
                             fontFeatureSettings = "tnum",
@@ -340,7 +429,7 @@ private fun TopHudBar(
                         Text(
                             text = "APEX ×${telemetry.comboCount}",
                             style = TextStyle(
-                                color = SolarAmber,
+                                color = if (isDaylight) Color(0xFFB45309) else SolarAmber,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold,
                                 fontFeatureSettings = "tnum",
@@ -351,25 +440,43 @@ private fun TopHudBar(
             }
         }
 
-        // Right: Physics Vision toggle (always free, full 48dp touch target)
-        IconButton(
-            onClick = onTogglePhysicsVision,
-            modifier = Modifier
-                .clip(RoundedCornerShape(14.dp))
-                .background(if (physicsVisionEnabled) CyanAccent.copy(alpha = 0.24f) else Color(0x880E1420))
-                .border(
-                    width = 1.dp,
-                    color = if (physicsVisionEnabled) CyanAccent else Color.Transparent,
-                    shape = RoundedCornerShape(14.dp),
+        // Right cluster: Settings (Menu/Paused only) + Physics Vision toggle (always free, 48dp each)
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (gameState is GameState.Menu || gameState is GameState.Paused) {
+                IconButton(
+                    onClick = onOpenSettings,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(hudChipBg)
+                        .testTag("open_settings_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Tune,
+                        contentDescription = "Open Tethers and Settings",
+                        tint = hudPrimaryText,
+                        modifier = Modifier.size(22.dp),
+                    )
+                }
+            }
+            IconButton(
+                onClick = onTogglePhysicsVision,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(if (physicsVisionEnabled) CyanAccent.copy(alpha = 0.24f) else hudChipBg)
+                    .border(
+                        width = 1.dp,
+                        color = if (physicsVisionEnabled) accentText else Color.Transparent,
+                        shape = RoundedCornerShape(14.dp),
+                    )
+                    .testTag("physics_vision_toggle"),
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Science,
+                    contentDescription = "Toggle Physics Vision HUD",
+                    tint = if (physicsVisionEnabled) accentText else hudPrimaryText,
+                    modifier = Modifier.size(22.dp),
                 )
-                .testTag("physics_vision_toggle"),
-        ) {
-            Icon(
-                imageVector = Icons.Outlined.Science,
-                contentDescription = "Toggle Physics Vision HUD",
-                tint = if (physicsVisionEnabled) CyanAccent else StarlightText,
-                modifier = Modifier.size(22.dp),
-            )
+            }
         }
     }
 }
@@ -377,34 +484,38 @@ private fun TopHudBar(
 @Composable
 private fun MenuOverlay(
     isLiteMode: Boolean,
+    isDaylight: Boolean,
+    materialName: String,
     seedLabel: String,
 ) {
+    val primaryText = if (isDaylight) Color(0xFF0F172A) else StarlightText
+    val secondaryText = if (isDaylight) Color(0xFF475569) else MutedSlateText
+    val accentText = if (isDaylight) Color(0xFF0284C7) else CyanAccent
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(bottom = 32.dp),
+            .padding(bottom = 28.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Text(
             text = "HOLD ANYWHERE TO SLING",
             style = MaterialTheme.typography.titleMedium.copy(
-                color = StarlightText,
+                color = primaryText,
                 fontWeight = FontWeight.Bold,
                 letterSpacing = 2.sp,
             ),
             modifier = Modifier.testTag("menu_cta_hint"),
         )
         Text(
-            text = "Release on the upswing • Drag down to reel • Hold mid-air to tuck",
-            style = MaterialTheme.typography.bodySmall.copy(
-                color = MutedSlateText,
-            ),
+            text = "Release on upswing • Drag down to reel • Hold mid-air to tuck",
+            style = MaterialTheme.typography.bodySmall.copy(color = secondaryText),
         )
         Text(
-            text = if (isLiteMode) "$seedLabel • LITE MODE (32 SPARKS)" else "$seedLabel • 120 HZ VERLET",
+            text = if (isLiteMode) "$materialName • $seedLabel • LITE" else "$materialName • $seedLabel",
             style = MaterialTheme.typography.labelSmall.copy(
-                color = CyanAccent.copy(alpha = 0.85f),
+                color = accentText.copy(alpha = 0.9f),
                 letterSpacing = 1.2.sp,
             ),
         )
@@ -415,6 +526,7 @@ private fun MenuOverlay(
 private fun PausedOverlay(
     onResume: () -> Unit,
     onRestart: () -> Unit,
+    onOpenSettings: () -> Unit,
     onQuit: () -> Unit,
 ) {
     Box(
@@ -455,6 +567,15 @@ private fun PausedOverlay(
                 Text("  RESUME", fontWeight = FontWeight.Bold)
             }
             OutlinedButton(
+                onClick = onOpenSettings,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("pause_settings_button"),
+            ) {
+                Text("TETHERS & SETTINGS", color = CyanAccent, fontWeight = FontWeight.SemiBold)
+            }
+            OutlinedButton(
                 onClick = onRestart,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -484,6 +605,8 @@ private fun GameOverOverlay(
     personalBestM: Float,
     peakSpeedMps: Float,
     maxGForce: Float,
+    speedUnit: SpeedUnit,
+    unlockNotice: String?,
     onRestart: () -> Unit,
 ) {
     val gapToBest = (personalBestM - distanceM).coerceAtLeast(0f)
@@ -538,6 +661,22 @@ private fun GameOverOverlay(
                     fontWeight = FontWeight.Bold,
                 ),
             )
+            if (unlockNotice != null) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(EmeraldSafe.copy(alpha = 0.2f))
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                ) {
+                    Text(
+                        text = unlockNotice,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            color = EmeraldSafe,
+                            fontWeight = FontWeight.Bold,
+                        ),
+                    )
+                }
+            }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -546,7 +685,7 @@ private fun GameOverOverlay(
                     .padding(vertical = 10.dp, horizontal = 14.dp),
                 horizontalArrangement = Arrangement.SpaceEvenly,
             ) {
-                SummaryStat("PEAK SPEED", String.format(Locale.US, "%.1f m/s", peakSpeedMps), EmeraldSafe)
+                SummaryStat("PEAK SPEED", speedUnit.format(peakSpeedMps), EmeraldSafe)
                 SummaryStat("MAX G-FORCE", String.format(Locale.US, "%.1f G", maxGForce), SolarAmber)
             }
             Spacer(modifier = Modifier.height(2.dp))

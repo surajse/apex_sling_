@@ -19,6 +19,9 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import com.example.data.VisualTheme
+import com.example.feedback.HapticEngine
+import com.example.feedback.ProceduralAudio
 import com.example.physics.AnchorType
 import com.example.physics.PhysicsConstants
 import com.example.physics.SurfaceMaterial
@@ -35,7 +38,8 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 // Pre-allocated visual constants (zero per-frame heap allocations inside Canvas draw block)
-private val RunnerCoreColor = Color(0xFFF8FAFC)
+private val RunnerDarkModeColor = Color(0xFFF8FAFC)
+private val RunnerDaylightColor = Color(0xFF0F172A)
 private val RunnerTuckTint = Color(0xFF38BDF8)
 private val ScarfColor = Color(0xFF38BDF8)
 private val TensionSafeColor = Color(0xFF38BDF8)
@@ -46,10 +50,15 @@ private val SteelColor = Color(0xFF94A3B8)
 private val CushionColor = Color(0xFFFBBF24)
 private val ReticleColor = Color(0xFF38BDF8)
 private val ApexGlowColor = Color(0xFFFBBF24)
-private val RidgeBackColor = Color(0x22000000)
-private val RidgeMidColor = Color(0x38000000)
-private val GridMarkerColor = Color(0x24F1F5F9)
+private val PbRibbonColor = Color(0xFF34D399)
+private val RidgeBackDark = Color(0x22000000)
+private val RidgeMidDark = Color(0x38000000)
+private val GridMarkerDark = Color(0x24F1F5F9)
+private val RidgeBackDay = Color(0x180F172A)
+private val RidgeMidDay = Color(0x260F172A)
+private val GridMarkerDay = Color(0x260F172A)
 private val TrackDotColor = Color(0x6638BDF8)
+
 private val StrokeHexHalo = Stroke(width = 9f, join = StrokeJoin.Round)
 private val StrokeHexCore = Stroke(width = 3.2f, join = StrokeJoin.Round)
 private val StrokeReticle = Stroke(width = 2.6f)
@@ -69,10 +78,11 @@ private val StrokeTrailCoreBuckets: Array<Stroke> = Array(6) { idx ->
 private const val TRAJECTORY_POINTS = 8
 private const val BUNGEE_COIL_SEGMENTS = 18
 private const val BASE_VISIBLE_HEIGHT_M = 20f
+private const val PB_MIN_DISPLAY_M = 20f
 
 /**
  * Reusable pre-allocated mutable camera and scratch buffers owned by [GameCanvas].
- * Guarantees ZERO Offset, Path, Paint, Brush, or List allocations inside Canvas { ... }.
+ * Guarantees ZERO Offset, Path, Paint, Brush, Stroke, or List allocations inside Canvas { ... }.
  */
 private class RenderScratch {
     var camX: Float = 0f
@@ -84,16 +94,22 @@ private class RenderScratch {
     var lastHudPublishMs: Long = 0L
     var alpha: Float = 0f
 
-    // Cached biome sky Brush (rebuilt only when distance bucket shifts by >= 10m)
+    // Cached theme + biome sky Brush (rebuilt only when theme changes or distance bucket shifts >= 10m)
     var cachedBiomeBucket: Int = -1
+    var cachedThemeOrdinal: Int = -1
     var cachedSkyTop: Color = Color(0xFF141926)
     var cachedSkyBottom: Color = Color(0xFF2B2233)
     var cachedAccent: Color = Color(0xFF38BDF8)
     var cachedHazard: Color = Color(0xFFFB7185)
+    var cachedRunnerColor: Color = RunnerDarkModeColor
+    var cachedRidgeBack: Color = RidgeBackDark
+    var cachedRidgeMid: Color = RidgeMidDark
+    var cachedGridColor: Color = GridMarkerDark
     var cachedSkyBrush: Brush = Brush.verticalGradient(listOf(cachedSkyTop, cachedSkyBottom))
     var cachedIsRain: Boolean = false
     var cachedIsEmbers: Boolean = false
     var cachedIsWarpStars: Boolean = false
+    var cachedIsDaylight: Boolean = false
 
     // Pre-allocated Path objects reused via reset()
     val hexPath: Path = Path()
@@ -117,12 +133,15 @@ fun GameCanvas(
     viewModel: GameViewModel,
     gameState: GameState,
     physicsVisionEnabled: Boolean,
+    visualTheme: VisualTheme,
+    reducedMotion: Boolean,
+    audioEngine: ProceduralAudio,
+    hapticEngine: HapticEngine,
     modifier: Modifier = Modifier,
 ) {
     val scratch = remember { RenderScratch() }
     var frameTick by remember { mutableLongStateOf(0L) }
 
-    // Fixed-timestep simulation loop tied strictly to composition lifecycle
     LaunchedEffect(viewModel) {
         scratch.lastFrameNanos = 0L
         while (true) {
@@ -138,6 +157,7 @@ fun GameCanvas(
                 scratch.smoothedFrameMs = scratch.smoothedFrameMs * 0.9f + frameMs * 0.1f
 
                 val state = viewModel.gameState.value
+                val prefs = viewModel.progress.value
                 val world = viewModel.world
                 val simTimeScale = when {
                     state is GameState.Paused -> 0f
@@ -152,11 +172,9 @@ fun GameCanvas(
                     else -> 1f
                 }
 
-                // Step simulation strictly when active or idling on live Menu pendulum
                 if (simTimeScale > 0f && (state is GameState.Menu || state is GameState.Playing || !world.body.isAlive)) {
                     val effectiveDt = clampedDt * simTimeScale
                     if (state is GameState.Menu) {
-                        // Gently keep starter pendulum gracefully swinging on the launch screen
                         val tether = world.activeTether
                         if (tether != null) {
                             val speed = world.body.velocity.length()
@@ -166,12 +184,48 @@ fun GameCanvas(
                             }
                         }
                         scratch.alpha = world.accumulateAndStep(effectiveDt)
-                        // Ignore accidental snap/events during idle Menu
                         world.drainEvents { }
+                        audioEngine.updateContinuousState(0f, 0f, false)
                     } else if (state is GameState.Playing) {
                         scratch.alpha = world.accumulateAndStep(effectiveDt)
-                        consumePhysicsEvents(viewModel)
+                        consumePhysicsEvents(viewModel, audioEngine, hapticEngine)
                         viewModel.maybeStreamNextChunk()
+
+                        // In-world Personal Best finish ribbon crossing celebration
+                        val pbTarget = viewModel.runStartPbSnapshotM
+                        if (pbTarget > PB_MIN_DISPLAY_M &&
+                            !viewModel.crossedPbBannerThisRun &&
+                            world.body.position.x >= pbTarget
+                        ) {
+                            viewModel.crossedPbBannerThisRun = true
+                            if (!prefs.reducedMotion) viewModel.apexFlashAlpha = 1f
+                            viewModel.particles.spawnBurst(
+                                x = pbTarget,
+                                y = world.body.position.y,
+                                count = 18,
+                                speedMin = 4f,
+                                speedMax = 14f,
+                                lifeMin = 0.28f,
+                                lifeMax = 0.55f,
+                                kind = 2,
+                            )
+                            audioEngine.playPersonalBestChime()
+                            hapticEngine.onPersonalBest()
+                        }
+
+                        // Continuous tension pitch creak, v^2 wind whoosh & redline haptic tick
+                        val active = world.activeTether
+                        val tRatio = active?.currentTensionRatio ?: 0f
+                        audioEngine.updateContinuousState(
+                            tensionRatio = tRatio,
+                            speedMps = world.body.velocity.length(),
+                            tetherAttached = active != null,
+                        )
+                        if (active != null && !active.neverSnaps() && tRatio >= 0.82f) {
+                            hapticEngine.onRedlineTension(tRatio)
+                        }
+                    } else {
+                        audioEngine.updateContinuousState(0f, 0f, false)
                     }
 
                     // Decay transient juice timers
@@ -189,7 +243,6 @@ fun GameCanvas(
                     }
                     scratch.shakePhase += clampedDt * 68f
 
-                    // Update particles, ribbon trail, and 6-node Verlet scarf
                     val speed = world.body.velocity.length()
                     viewModel.particles.update(effectiveDt, world.gravityMps2)
                     viewModel.particles.updateAmbient(
@@ -244,24 +297,67 @@ fun GameCanvas(
                     scratch.camX += (targetCamX - scratch.camX) * camLerp
                     scratch.camY += (targetCamY - scratch.camY) * camLerp
                     scratch.zoomMeters += (targetZoom - scratch.zoomMeters) * (clampedDt * 3.2f).coerceIn(0f, 1f)
+                } else {
+                    audioEngine.updateContinuousState(0f, 0f, false)
                 }
 
-                // Update biome palette cache only on 10m bucket change (zero per-frame Brush allocs)
+                // Update cached theme / biome sky Brush only on theme change or 10m distance bucket change
+                val activeTheme = prefs.visualTheme
                 val distBucket = (world.maxDistanceM / 10f).toInt().coerceAtLeast(0)
-                if (distBucket != scratch.cachedBiomeBucket) {
+                if (distBucket != scratch.cachedBiomeBucket || activeTheme.ordinal != scratch.cachedThemeOrdinal) {
                     scratch.cachedBiomeBucket = distBucket
-                    val p = BiomePalette.sampleAtDistance(world.maxDistanceM)
-                    scratch.cachedSkyTop = Color(p.skyTopArgb)
-                    scratch.cachedSkyBottom = Color(p.skyBottomArgb)
-                    scratch.cachedAccent = Color(p.accentArgb)
-                    scratch.cachedHazard = Color(p.hazardArgb)
+                    scratch.cachedThemeOrdinal = activeTheme.ordinal
+                    when (activeTheme) {
+                        VisualTheme.VOID_OLED -> {
+                            val oled = BiomePalette.VOID_OLED
+                            scratch.cachedSkyTop = Color(oled.skyTopArgb)
+                            scratch.cachedSkyBottom = Color(oled.skyBottomArgb)
+                            scratch.cachedAccent = Color(oled.accentArgb)
+                            scratch.cachedHazard = Color(oled.hazardArgb)
+                            scratch.cachedRunnerColor = RunnerDarkModeColor
+                            scratch.cachedRidgeBack = Color(0xFF0A0E16)
+                            scratch.cachedRidgeMid = Color(0xFF111827)
+                            scratch.cachedGridColor = GridMarkerDark
+                            scratch.cachedIsRain = false
+                            scratch.cachedIsEmbers = false
+                            scratch.cachedIsWarpStars = true
+                            scratch.cachedIsDaylight = false
+                        }
+                        VisualTheme.DAYLIGHT -> {
+                            val day = BiomePalette.HIGH_CONTRAST_DAYLIGHT
+                            scratch.cachedSkyTop = Color(day.skyTopArgb)
+                            scratch.cachedSkyBottom = Color(day.skyBottomArgb)
+                            scratch.cachedAccent = Color(day.accentArgb)
+                            scratch.cachedHazard = Color(day.hazardArgb)
+                            scratch.cachedRunnerColor = RunnerDaylightColor
+                            scratch.cachedRidgeBack = RidgeBackDay
+                            scratch.cachedRidgeMid = RidgeMidDay
+                            scratch.cachedGridColor = GridMarkerDay
+                            scratch.cachedIsRain = false
+                            scratch.cachedIsEmbers = false
+                            scratch.cachedIsWarpStars = false
+                            scratch.cachedIsDaylight = true
+                        }
+                        VisualTheme.BIOMES -> {
+                            val p = BiomePalette.sampleAtDistance(world.maxDistanceM)
+                            scratch.cachedSkyTop = Color(p.skyTopArgb)
+                            scratch.cachedSkyBottom = Color(p.skyBottomArgb)
+                            scratch.cachedAccent = Color(p.accentArgb)
+                            scratch.cachedHazard = Color(p.hazardArgb)
+                            scratch.cachedRunnerColor = RunnerDarkModeColor
+                            scratch.cachedRidgeBack = RidgeBackDark
+                            scratch.cachedRidgeMid = RidgeMidDark
+                            scratch.cachedGridColor = GridMarkerDark
+                            scratch.cachedIsRain = p.activeBiome.hasMonsoonRain
+                            scratch.cachedIsEmbers = p.activeBiome.hasRisingEmbers
+                            scratch.cachedIsWarpStars = p.activeBiome.hasWarpStars
+                            scratch.cachedIsDaylight = false
+                        }
+                    }
                     scratch.cachedSkyBrush = Brush.verticalGradient(listOf(scratch.cachedSkyTop, scratch.cachedSkyBottom))
-                    scratch.cachedIsRain = p.activeBiome.hasMonsoonRain
-                    scratch.cachedIsEmbers = p.activeBiome.hasRisingEmbers
-                    scratch.cachedIsWarpStars = p.activeBiome.hasWarpStars
                 }
 
-                // Throttle Compose StateFlow telemetry updates to ~16 Hz (zero UI recomposition stutter)
+                // Throttle Compose StateFlow telemetry updates to ~16 Hz
                 val nowMs = frameNanos / 1_000_000L
                 if (nowMs - scratch.lastHudPublishMs >= 60L) {
                     scratch.lastHudPublishMs = nowMs
@@ -274,15 +370,17 @@ fun GameCanvas(
         }
     }
 
+    // Ensure theme argument read triggers invalidation smoothly if changed while paused
+    val themeOrdinal = visualTheme.ordinal
+
     Canvas(modifier = modifier.fillMaxSize()) {
-        // Reading frameTick invalidates ONLY the draw phase (never layout or composition!)
         val tickRead = frameTick
-        if (tickRead < 0L) return@Canvas
+        if (tickRead < 0L || themeOrdinal < 0) return@Canvas
 
         val w = size.width
         val h = size.height
         val pxPerM = (minOf(w, h) / scratch.zoomMeters).coerceAtLeast(12f)
-        val shakeMag = (viewModel.shakeTrauma * viewModel.shakeTrauma * 6f).coerceAtMost(6f)
+        val shakeMag = if (reducedMotion) 0f else (viewModel.shakeTrauma * viewModel.shakeTrauma * 6f).coerceAtMost(6f)
         val shakeX = sin(scratch.shakePhase) * shakeMag
         val shakeY = cos(scratch.shakePhase * 1.37f) * shakeMag
         val originScreenX = w * 0.38f + shakeX
@@ -294,19 +392,39 @@ fun GameCanvas(
         val interpX = body.prevPosition.x + (body.position.x - body.prevPosition.x) * alpha
         val interpY = body.prevPosition.y + (body.position.y - body.prevPosition.y) * alpha
         val speed = body.velocity.length()
+        val pulseTime = world.simulationTimeS
 
-        // 1. Biome sky gradient (cached Brush)
+        // 1. Cached theme / biome sky gradient
         drawRect(brush = scratch.cachedSkyBrush)
 
         // 2. Parallax ridges & 50m world markers
-        drawParallaxLayers(w, h, scratch.camX, pxPerM, originScreenX, scratch.ridgePath)
+        drawParallaxLayers(w, h, scratch.camX, pxPerM, originScreenX, scratch)
 
-        // 3. Weather particles (dust motes, Galilean rain, rising embers, warp starlight >45 m/s)
-        drawAmbientWeather(w, h, viewModel.particles, scratch, body.velocity.x, body.velocity.y, speed)
+        // 3. In-world glowing holographic Personal Best finish ribbon (when > 20m)
+        val pbX = viewModel.runStartPbSnapshotM
+        if (pbX > PB_MIN_DISPLAY_M) {
+            val pbScreenX = originScreenX + (pbX - scratch.camX) * pxPerM
+            if (pbScreenX in -40f..(w + 40f)) {
+                val pbAlpha = if (viewModel.crossedPbBannerThisRun) 0.90f else 0.55f
+                val pbColor = if (viewModel.crossedPbBannerThisRun) ApexGlowColor else PbRibbonColor
+                drawLine(pbColor.copy(alpha = pbAlpha * 0.28f), Offset(pbScreenX, 0f), Offset(pbScreenX, h), strokeWidth = 14f)
+                drawLine(pbColor.copy(alpha = pbAlpha), Offset(pbScreenX, 0f), Offset(pbScreenX, h), strokeWidth = 2.6f)
+                // Vertical holographic beacon diamonds along ribbon
+                val stepY = 54f
+                val drift = (pulseTime * 36f) % stepY
+                var ry = drift
+                while (ry < h) {
+                    drawCircle(pbColor.copy(alpha = pbAlpha), radius = 4.2f, center = Offset(pbScreenX, ry))
+                    ry += stepY
+                }
+            }
+        }
 
-        // 4. World segments (angled bounce bumpers & jagged pulsing hazards)
+        // 4. Weather particles (dust motes, Galilean rain, rising embers, warp starlight >45 m/s)
+        drawAmbientWeather(w, h, viewModel.particles, scratch, body.velocity.x, body.velocity.y, speed, reducedMotion)
+
+        // 5. World segments (angled bounce bumpers & jagged pulsing hazards)
         val segments = world.getSegments()
-        val pulseTime = world.simulationTimeS
         for (i in segments.indices) {
             val seg = segments[i]
             val sx1 = originScreenX + (seg.start.x - scratch.camX) * pxPerM
@@ -330,7 +448,7 @@ fun GameCanvas(
             }
         }
 
-        // 5. Anchors + live candidate target reticle
+        // 6. Anchors + live candidate target reticle
         val candidate = if (gameState is GameState.Playing && world.activeTether == null) world.findBestCandidateAnchor() else null
         val anchors = world.getAnchors()
         for (i in anchors.indices) {
@@ -340,7 +458,6 @@ fun GameCanvas(
             val ay = originScreenY - (pos.y - scratch.camY) * pxPerM
             if (ax < -80f || ax > w + 80f) continue
 
-            // Oscillating track dotted line
             if (anchor.type == AnchorType.OSCILLATING && anchor.oscAmplitudeM > 0f) {
                 val baseAy = originScreenY - (anchor.basePosition.y - scratch.camY) * pxPerM
                 val ampPx = anchor.oscAmplitudeM * pxPerM
@@ -375,13 +492,13 @@ fun GameCanvas(
             }
 
             if (candidate != null && candidate.id == anchor.id) {
-                val pulseR = 23f + sin(pulseTime * 8f) * 3.5f
+                val pulseR = 23f + if (reducedMotion) 0f else sin(pulseTime * 8f) * 3.5f
                 drawCircle(ReticleColor.copy(alpha = 0.25f), radius = pulseR + 4f, center = Offset(ax, ay))
                 drawCircle(ReticleColor, radius = pulseR, center = Offset(ax, ay), style = StrokeReticle)
             }
         }
 
-        // 6. Subtle 0.35s parabolic trajectory preview (during swing or Physics Vision)
+        // 7. Subtle 0.35s parabolic trajectory preview
         val runnerSX = originScreenX + (interpX - scratch.camX) * pxPerM
         val runnerSY = originScreenY - (interpY - scratch.camY) * pxPerM
         if (gameState is GameState.Playing && (world.activeTether != null || physicsVisionEnabled) && speed > 3f) {
@@ -394,10 +511,10 @@ fun GameCanvas(
             }
         }
 
-        // 7. Velocity motion ribbon (64-vertex FloatArray pool, 2-layer glow)
+        // 8. Velocity motion ribbon (64-vertex FloatArray pool)
         drawTrailRibbon(viewModel.trails, originScreenX, originScreenY, scratch.camX, scratch.camY, pxPerM, speed, scratch.cachedAccent, scratch.trailPath)
 
-        // 8. Active tether or broken recoil stub
+        // 9. Active tether or snapped recoil stub
         val activeTether = world.activeTether
         if (activeTether != null) {
             val aPos = activeTether.anchor.positionAt(pulseTime)
@@ -408,9 +525,9 @@ fun GameCanvas(
                 activeTether.isElasticMode() -> RubberColor
                 ratio >= 0.85f -> TensionCriticalColor
                 ratio >= 0.58f -> TensionAmberColor
-                else -> TensionSafeColor
+                else -> scratch.cachedAccent
             }
-            val thickCore = 3.2f + if (ratio > 0.7f) sin(pulseTime * 48f) * 1.1f + 1.2f else 0f
+            val thickCore = 3.2f + if (ratio > 0.7f && !reducedMotion) sin(pulseTime * 48f) * 1.1f + 1.2f else 0f
 
             if (activeTether.isElasticMode()) {
                 drawSpringCoil(ax, ay, runnerSX, runnerSY, ropeColor, scratch.springPath)
@@ -421,7 +538,7 @@ fun GameCanvas(
                     rx = runnerSX,
                     ry = runnerSY,
                     isSlack = activeTether.isSlack,
-                    latchWaveS = viewModel.latchWaveTimeS,
+                    latchWaveS = if (reducedMotion) 0f else viewModel.latchWaveTimeS,
                     tensionRatio = ratio,
                     pulseTime = pulseTime,
                     color = ropeColor,
@@ -438,10 +555,11 @@ fun GameCanvas(
             drawLine(TensionCriticalColor.copy(alpha = decay), Offset(sx, sy), Offset(ex, ey), strokeWidth = 3.5f, cap = StrokeCap.Round)
         }
 
-        // 9. 6-node Verlet runner scarf
-        drawScarf(viewModel.trails, originScreenX, originScreenY, scratch.camX, scratch.camY, pxPerM, if (viewModel.apexFlashAlpha > 0.1f) ApexGlowColor else ScarfColor, scratch.scarfPath)
+        // 10. 6-node Verlet runner scarf
+        val effectiveFlash = if (reducedMotion) 0f else viewModel.apexFlashAlpha
+        drawScarf(viewModel.trails, originScreenX, originScreenY, scratch.camX, scratch.camY, pxPerM, if (effectiveFlash > 0.1f) ApexGlowColor else ScarfColor, scratch.scarfPath)
 
-        // 10. Articulated runner silhouette (leans into velocity, compresses when tucked)
+        // 11. Articulated runner silhouette
         drawRunner(
             rx = runnerSX,
             ry = runnerSY,
@@ -449,13 +567,14 @@ fun GameCanvas(
             vy = body.velocity.y,
             isTucked = body.isTucked,
             angleRad = body.angleRad,
-            apexFlash = viewModel.apexFlashAlpha,
+            apexFlash = effectiveFlash,
+            baseColor = scratch.cachedRunnerColor,
         )
 
-        // 11. Spark particles (128 pool / 32 Lite Mode)
+        // 12. Spark particles
         drawSparks(viewModel.particles, originScreenX, originScreenY, scratch.camX, scratch.camY, pxPerM)
 
-        // 12. Optional Physics Vision force vectors directly on the runner
+        // 13. Physics Vision force vectors
         if (physicsVisionEnabled) {
             drawPhysicsVectors(
                 world = world,
@@ -465,15 +584,15 @@ fun GameCanvas(
             )
         }
 
-        // 13. High-speed subtle edge wind streaks (>25 m/s)
-        if (speed > 25f) {
+        // 14. High-speed subtle edge wind streaks (>25 m/s)
+        if (speed > 25f && !reducedMotion) {
             val streakAlpha = ((speed - 25f) / 35f).coerceIn(0f, 0.28f)
             for (i in 0 until 8) {
                 val yNorm = (i * 0.123f + 0.06f)
                 val xOff = ((pulseTime * 1900f + i * 310f) % (w + 180f))
                 val sx = w - xOff
                 drawLine(
-                    color = RunnerCoreColor.copy(alpha = streakAlpha),
+                    color = scratch.cachedRunnerColor.copy(alpha = streakAlpha),
                     start = Offset(sx, h * yNorm),
                     end = Offset(sx + 75f, h * yNorm),
                     strokeWidth = 1.6f,
@@ -483,12 +602,19 @@ fun GameCanvas(
     }
 }
 
-private fun consumePhysicsEvents(viewModel: GameViewModel) {
+private fun consumePhysicsEvents(
+    viewModel: GameViewModel,
+    audio: ProceduralAudio,
+    haptics: HapticEngine,
+) {
     val world = viewModel.world
+    val reducedMotion = viewModel.progress.value.reducedMotion
     world.drainEvents { event ->
         when (event) {
             is WorldEvent.TetherAttached -> {
                 viewModel.latchWaveTimeS = 0.16f
+                audio.playLatch()
+                haptics.onLatch()
                 viewModel.particles.spawnBurst(
                     x = event.anchor.basePosition.x,
                     y = event.anchor.basePosition.y,
@@ -503,8 +629,10 @@ private fun consumePhysicsEvents(viewModel: GameViewModel) {
             is WorldEvent.TetherDetached -> {
                 if (event.isApexRelease) {
                     viewModel.comboCount += 1
-                    viewModel.hitstopRemainingS = 0.024f // Crisp 24ms apex micro-hitstop
-                    viewModel.apexFlashAlpha = 1f
+                    viewModel.hitstopRemainingS = 0.024f
+                    if (!reducedMotion) viewModel.apexFlashAlpha = 1f
+                    audio.playApexChime(viewModel.comboCount)
+                    haptics.onApexRelease()
                     viewModel.particles.spawnBurst(
                         x = world.body.position.x,
                         y = world.body.position.y,
@@ -518,6 +646,8 @@ private fun consumePhysicsEvents(viewModel: GameViewModel) {
                 }
             }
             is WorldEvent.RopeSnapped -> {
+                audio.playSnap()
+                haptics.onSnapOrCrash()
                 viewModel.triggerRopeSnapped(
                     peakTensionN = event.peakTensionN,
                     limitN = event.limitN,
@@ -526,6 +656,8 @@ private fun consumePhysicsEvents(viewModel: GameViewModel) {
                 )
             }
             is WorldEvent.AnchorCrumbled -> {
+                audio.playBounce(0.3f)
+                haptics.onBounce()
                 viewModel.particles.spawnBurst(
                     x = event.anchor.basePosition.x,
                     y = event.anchor.basePosition.y,
@@ -538,7 +670,11 @@ private fun consumePhysicsEvents(viewModel: GameViewModel) {
                 )
             }
             is WorldEvent.SurfaceBounced -> {
-                viewModel.shakeTrauma = (viewModel.shakeTrauma + 0.25f).coerceAtMost(0.55f)
+                audio.playBounce(event.segment.material.restitution)
+                haptics.onBounce()
+                if (!reducedMotion) {
+                    viewModel.shakeTrauma = (viewModel.shakeTrauma + 0.25f).coerceAtMost(0.55f)
+                }
                 viewModel.particles.spawnBurst(
                     x = event.contactPoint.x,
                     y = event.contactPoint.y,
@@ -551,9 +687,13 @@ private fun consumePhysicsEvents(viewModel: GameViewModel) {
                 )
             }
             is WorldEvent.HazardCrashed -> {
+                audio.playSnap()
+                haptics.onSnapOrCrash()
                 viewModel.triggerCrashed("Hazard Impact!")
             }
             WorldEvent.ChasmCrashed -> {
+                audio.playSnap()
+                haptics.onSnapOrCrash()
                 viewModel.triggerCrashed("Chasm Drop!")
             }
         }
@@ -566,9 +706,9 @@ private fun DrawScope.drawParallaxLayers(
     camX: Float,
     pxPerM: Float,
     originScreenX: Float,
-    path: Path,
+    scratch: RenderScratch,
 ) {
-    // Distant mountain ridge (0.1x parallax)
+    val path = scratch.ridgePath
     path.reset()
     val backOffset = camX * 0.10f * pxPerM
     path.moveTo(0f, h)
@@ -581,24 +721,22 @@ private fun DrawScope.drawParallaxLayers(
     }
     path.lineTo(w, h)
     path.close()
-    drawPath(path, RidgeBackColor)
+    drawPath(path, scratch.cachedRidgeBack)
 
-    // Mid pillars (0.3x parallax)
     val midStepPx = 220f
     val midScroll = (camX * 0.30f * pxPerM) % midStepPx
     var mx = -midScroll
     while (mx < w + midStepPx) {
         val pillarH = h * (0.28f + 0.10f * sin((mx + midScroll) * 0.02f))
-        drawRect(RidgeMidColor, topLeft = Offset(mx, h - pillarH), size = Size(24f, pillarH))
+        drawRect(scratch.cachedRidgeMid, topLeft = Offset(mx, h - pillarH), size = Size(24f, pillarH))
         mx += midStepPx
     }
 
-    // Subtle foreground 50m marker lines (1.0x world space)
     val firstMarker = ((camX - 40f) / 50f).toInt().coerceAtLeast(0) * 50
     for (m in firstMarker..(firstMarker + 200) step 50) {
         val sx = originScreenX + (m - camX) * pxPerM
         if (sx < 0f || sx > w) continue
-        drawLine(GridMarkerColor, Offset(sx, 0f), Offset(sx, h), strokeWidth = 1.5f)
+        drawLine(scratch.cachedGridColor, Offset(sx, 0f), Offset(sx, h), strokeWidth = 1.5f)
     }
 }
 
@@ -610,34 +748,32 @@ private fun DrawScope.drawAmbientWeather(
     vx: Float,
     vy: Float,
     speed: Float,
+    reducedMotion: Boolean,
 ) {
-    val count = pool.maxAmbient
+    val count = if (reducedMotion) pool.maxAmbient / 2 else pool.maxAmbient
     for (i in 0 until count) {
         val x = pool.ambientNormX(i) * w
         val y = pool.ambientNormY(i) * h
         val sz = pool.ambientSize(i)
         when {
             scratch.cachedIsRain -> {
-                // Galilean diagonal rain aligned to relative velocity (v_rain - v_player)
                 val dx = (-vx * 0.45f).coerceIn(-28f, 28f) - 4f
                 val dy = (22f - vy * 0.18f).coerceIn(10f, 36f)
                 drawLine(scratch.cachedAccent.copy(alpha = 0.24f), Offset(x, y), Offset(x + dx, y + dy), strokeWidth = 1.5f)
             }
-            scratch.cachedIsWarpStars && speed > 45f -> {
+            scratch.cachedIsWarpStars && speed > 45f && !reducedMotion -> {
                 val len = ((speed - 40f) * 1.4f).coerceIn(8f, 65f)
-                drawLine(RunnerCoreColor.copy(alpha = 0.48f), Offset(x, y), Offset(x + len, y), strokeWidth = sz * 0.7f)
+                drawLine(scratch.cachedRunnerColor.copy(alpha = 0.48f), Offset(x, y), Offset(x + len, y), strokeWidth = sz * 0.7f)
             }
             scratch.cachedIsEmbers -> {
-                drawCircle(SolarAmberColorOrHazard(scratch.cachedAccent, 0.35f), radius = sz * 1.3f, center = Offset(x, y))
+                drawCircle(scratch.cachedAccent.copy(alpha = 0.35f), radius = sz * 1.3f, center = Offset(x, y))
             }
             else -> {
-                drawCircle(RunnerCoreColor.copy(alpha = 0.16f), radius = sz, center = Offset(x, y))
+                drawCircle(scratch.cachedRunnerColor.copy(alpha = 0.16f), radius = sz, center = Offset(x, y))
             }
         }
     }
 }
-
-private fun SolarAmberColorOrHazard(color: Color, alpha: Float): Color = color.copy(alpha = alpha)
 
 private fun DrawScope.drawHexagonAnchor(cx: Float, cy: Float, radius: Float, color: Color, path: Path) {
     path.reset()
@@ -667,7 +803,6 @@ private fun DrawScope.drawHazardSegment(
     drawLine(color.copy(alpha = 0.25f), Offset(x1, y1), Offset(x2, y2), strokeWidth = thickPx + 10f, cap = StrokeCap.Round)
     drawLine(color.copy(alpha = alphaPulse), Offset(x1, y1), Offset(x2, y2), strokeWidth = thickPx, cap = StrokeCap.Round)
 
-    // Jagged edge triangles along segment
     path.reset()
     val dx = x2 - x1
     val dy = y2 - y1
@@ -796,22 +931,20 @@ private fun DrawScope.drawRunner(
     isTucked: Boolean,
     angleRad: Float,
     apexFlash: Float,
+    baseColor: Color,
 ) {
-    val core = if (apexFlash > 0.2f) ApexGlowColor else if (isTucked) RunnerTuckTint else RunnerCoreColor
+    val core = if (apexFlash > 0.2f) ApexGlowColor else if (isTucked) RunnerTuckTint else baseColor
     val lean = (atan2(vx, 14f)).coerceIn(-0.6f, 0.7f) + angleRad * 0.25f
     val torsoLen = if (isTucked) 12f else 20f
     val headOffsetX = sin(lean) * torsoLen * 0.6f
     val headOffsetY = -cos(lean) * torsoLen * 0.65f
 
-    // Subtle aura halo (no BlurMaskFilter)
     val haloRadius = if (isTucked) 20f else 24f + apexFlash * 14f
     drawCircle(core.copy(alpha = 0.16f + apexFlash * 0.28f), radius = haloRadius, center = Offset(rx, ry))
 
     if (isTucked) {
-        // Aerodynamic teardrop tuck silhouette
         drawCircle(core, radius = 11.5f, center = Offset(rx, ry))
     } else {
-        // Articulated minimalist runner (torso + head + legs swept opposite velocity)
         val tailX = rx - sin(lean) * torsoLen * 0.55f
         val tailY = ry + cos(lean) * torsoLen * 0.55f
         drawLine(core, Offset(tailX, tailY), Offset(rx + headOffsetX * 0.7f, ry + headOffsetY * 0.7f), strokeWidth = 5.5f, cap = StrokeCap.Round)
