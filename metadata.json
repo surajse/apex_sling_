@@ -1,0 +1,6 @@
+{
+  "name": "Apex Sling",
+  "description": "Real-physics one-thumb 2D pendulum momentum and tether runner",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
