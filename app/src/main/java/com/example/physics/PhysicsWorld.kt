@@ -123,6 +123,63 @@ class PhysicsWorld(
         return snapshot
     }
 
+    /** Zero-allocation event consumer for 120 FPS render loops. */
+    inline fun drainEvents(consumer: (WorldEvent) -> Unit) {
+        val list = pendingEventsList()
+        val size = list.size
+        for (i in 0 until size) {
+            consumer(list[i])
+        }
+        if (size > 0) list.clear()
+    }
+
+    @PublishedApi
+    internal fun pendingEventsList(): ArrayList<WorldEvent> = pendingEvents
+
+    /** Checks whether any non-elastic anchor is inside capture radius right now. */
+    fun hasCandidateAnchor(): Boolean = findBestCandidateAnchor() != null
+
+    /** Zero-allocation parabolic launch trajectory preview writer into caller FloatArrays. */
+    fun writeTrajectoryPreview(
+        outX: FloatArray,
+        outY: FloatArray,
+        maxPoints: Int = outX.size.coerceAtMost(outY.size),
+        stepS: Float = 0.045f,
+    ): Int {
+        var px = body.position.x
+        var py = body.position.y
+        var vx = body.velocity.x
+        var vy = body.velocity.y
+        val m = body.massKg
+        val g = gravityMps2
+        val rho = airDensityRho
+        val cd = PhysicsConstants.CD_RUNNER
+        val area = body.effectiveAreaM2(material.dragAreaFactor)
+        val wx = windVelocityMps.x
+        val wy = windVelocityMps.y
+
+        for (i in 0 until maxPoints) {
+            val rx = vx - wx
+            val ry = vy - wy
+            val speedSq = rx * rx + ry * ry
+            var dragAx = 0f
+            var dragAy = 0f
+            if (rho > 0f && speedSq > Vec2.EPSILON * Vec2.EPSILON) {
+                val speed = kotlin.math.sqrt(speedSq)
+                val dragMag = 0.5f * rho * speedSq * cd * area / m
+                dragAx = -(rx / speed) * dragMag
+                dragAy = -(ry / speed) * dragMag
+            }
+            vx += dragAx * stepS
+            vy += (-g + dragAy) * stepS
+            px += vx * stepS
+            py += vy * stepS
+            outX[i] = px
+            outY[i] = py
+        }
+        return maxPoints
+    }
+
     fun requestAttach() {
         inputBufferRemainingS = PhysicsConstants.ANCHOR_INPUT_BUFFER_S
         tryAttachCandidate()
